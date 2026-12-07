@@ -25,11 +25,13 @@ import android.provider.Settings
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuProvider
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -43,12 +45,15 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToLong
 
 class PingService : Service() {
 
     interface UiListener {
         fun onStateUpdated()
     }
+
+    private data class PingResult(val latencyMs: Long, val failReason: String? = null)
 
     companion object {
         const val ACTION_START = "com.pingip.app.START"
@@ -58,8 +63,8 @@ class PingService : Service() {
         const val ACTION_RELOAD_CONFIG = "com.pingip.app.RELOAD_CONFIG"
         const val ACTION_CLEAR_LOG = "com.pingip.app.CLEAR_LOG"
 
-        private const val CHANNEL_ID = "pingip_v47_channel"
-        private const val NOTIF_ID = 4701
+        private const val CHANNEL_ID = "pingip_v48_channel"
+        private const val NOTIF_ID = 4801
         private val TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
         @Volatile var isRunning: Boolean = false
@@ -144,6 +149,8 @@ class PingService : Service() {
     @Volatile private var shizukuBound = false
     @Volatile private var shizukuArgs: Shizuku.UserServiceArgs? = null
     @Volatile private var shizukuLatch: CountDownLatch? = null
+    @Volatile private var lastShizukuError: String = ""
+    @Volatile private var lastLoggedShizukuError: String = ""
 
     private val shizukuConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -177,6 +184,9 @@ class PingService : Service() {
         try {
             System.setProperty("http.keepAlive", "true")
             System.setProperty("http.maxConnections", "4")
+        } catch (_: Throwable) {}
+        try {
+            ShizukuProvider.requestBinderForNonProviderProcess(applicationContext)
         } catch (_: Throwable) {}
         createNotificationChannel()
         cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -223,6 +233,7 @@ class PingService : Service() {
                 trimLogs(newCfg.maxLogLines)
                 if (isRunning) {
                     if (oldCfg.execMode != newCfg.execMode) {
+                        lastLoggedShizukuError = ""
                         addLog("CONFIG: Ganti mode -> ${modeDisplayName(newCfg.execMode)}")
                         if (oldCfg.execMode == PingConfig.MODE_ROOT) rootShell.close()
                         if (oldCfg.execMode == PingConfig.MODE_SHIZUKU) unbindShizuku()
@@ -231,11 +242,11 @@ class PingService : Service() {
                         vpnFilterChecked = false
                     }
                     val postDesc = if (newCfg.postToggleMode == PingConfig.POST_IP_CHANGE) {
-                        "Tunggu IP (+${newCfg.ipStabilizeSec}s)"
+                        "Tunggu IP (+${PingConfig.formatSec(newCfg.ipStabilizeSec)}s)"
                     } else {
-                        "Cooldown ${newCfg.cooldownSec}s"
+                        "Cooldown ${PingConfig.formatSec(newCfg.cooldownSec)}s"
                     }
-                    addLog("CONFIG: Hot-Reload (${methodDisplayName(newCfg.pingMethod)} | $postDesc)")
+                    addLog("CONFIG: Hot-Reload (${methodDisplayName(newCfg.pingMethod)} ${PingConfig.formatSec(newCfg.intervalSec)}s | $postDesc)")
                     wakeWorker()
                     notifyUi()
                 }
@@ -260,6 +271,7 @@ class PingService : Service() {
         lastToggleTime = "-"
         startTimeElapsed = SystemClock.elapsedRealtime()
         vpnFilterChecked = false
+        lastLoggedShizukuError = ""
         runningFlag.set(true)
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -268,7 +280,7 @@ class PingService : Service() {
             try { acquire() } catch (_: Throwable) {}
         }
 
-        val notif = buildNotification("Memulai PingIP v4.7...")
+        val notif = buildNotification("Memulai PingIP v4.8...")
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
@@ -276,8 +288,8 @@ class PingService : Service() {
         }
 
         PingTileService.requestSync(this)
-        addLog("=== PingIP v4.7 Ultra-Slim Dimulai ===")
-        addLog("Mode: ${modeDisplayName(config.execMode)} | Ping: ${methodDisplayName(config.pingMethod)} | IP Awal: $currentCellIp")
+        addLog("=== PingIP v4.8 Ultra-Slim Dimulai ===")
+        addLog("Mode: ${modeDisplayName(config.execMode)} | Ping: ${methodDisplayName(config.pingMethod)} (${PingConfig.formatSec(config.intervalSec)}s) | IP Awal: $currentCellIp")
         setStatus("Menyiapkan layanan...", forceNotif = true)
 
         workerThread = Thread({ runMonitorLoop() }, "PingIP-Worker").apply {
@@ -298,7 +310,7 @@ class PingService : Service() {
                 if (ensureShellReady(cfg)) {
                     val oldIp = currentCellIp
                     val startGen = cellLinkGeneration
-                    addLog("[MANUAL] Mode Pesawat (${cfg.airplaneDelaySec}s) | IP Lama: $oldIp")
+                    addLog("[MANUAL] Mode Pesawat (${PingConfig.formatSec(cfg.airplaneDelaySec)}s) | IP Lama: $oldIp")
                     setStatus("Mode Pesawat (Manual)...", forceNotif = true)
                     val ok = executeAirplaneToggle(cfg)
                     failCount = 0
@@ -316,7 +328,7 @@ class PingService : Service() {
                 lastPauseReason = "manual"
                 failCount = 0
                 setStatus("JEDA - Manual", forceNotif = false)
-                interruptibleSleep((cfg.watcherSec * 1000.0).toLong())
+                interruptibleSleep((cfg.watcherSec * 1000.0).roundToLong())
                 continue
             }
 
@@ -328,7 +340,7 @@ class PingService : Service() {
                     addLog("JEDA - Wi-Fi terhubung")
                     setStatus("JEDA - Wi-Fi aktif", forceNotif = true)
                 }
-                interruptibleSleep((cfg.watcherSec * 1000.0).toLong())
+                interruptibleSleep((cfg.watcherSec * 1000.0).roundToLong())
                 continue
             }
 
@@ -340,7 +352,7 @@ class PingService : Service() {
                     addLog("JEDA - Data Seluler mati")
                     setStatus("JEDA - Data mati", forceNotif = true)
                 }
-                interruptibleSleep((cfg.watcherSec * 1000.0).toLong())
+                interruptibleSleep((cfg.watcherSec * 1000.0).roundToLong())
                 continue
             }
 
@@ -353,7 +365,7 @@ class PingService : Service() {
                         addLog("JEDA - VPN belum aktif")
                         setStatus("JEDA - Menunggu VPN", forceNotif = true)
                     }
-                    interruptibleSleep((cfg.watcherSec * 1000.0).toLong())
+                    interruptibleSleep((cfg.watcherSec * 1000.0).roundToLong())
                     continue
                 }
                 if (cfg.execMode == PingConfig.MODE_ASSISTANT) {
@@ -364,8 +376,8 @@ class PingService : Service() {
                         vpnFilterMatched = checkVpnPackageMatches(cfg)
                         vpnFilterChecked = true
                     } else {
-                        setStatus("Menunggu akses ${modeDisplayName(cfg.execMode)}...", forceNotif = true)
-                        interruptibleSleep((cfg.shizukuRetrySec * 1000.0).toLong())
+                        handleShellNotReady(cfg)
+                        interruptibleSleep((cfg.shizukuRetrySec * 1000.0).roundToLong())
                         continue
                     }
                 }
@@ -377,23 +389,15 @@ class PingService : Service() {
                         addLog("JEDA - VPN aktif bukan ${cfg.vpnPackageFilter}")
                         setStatus("JEDA - Filter VPN tidak cocok", forceNotif = true)
                     }
-                    interruptibleSleep((cfg.watcherSec * 1000.0).toLong())
+                    interruptibleSleep((cfg.watcherSec * 1000.0).roundToLong())
                     continue
                 }
             }
 
             if (!ensureShellReady(cfg)) {
-                val msg = when (cfg.execMode) {
-                    PingConfig.MODE_SHIZUKU -> "Menunggu Shizuku aktif (${cfg.shizukuRetrySec}s)..."
-                    PingConfig.MODE_ASSISTANT -> "PingIP belum dipilih sebagai Asisten Digital..."
-                    else -> "Gagal akses Root (su), coba lagi..."
-                }
-                if (lastPauseReason != "shell") {
-                    lastPauseReason = "shell"
-                    addLog("WARN - $msg")
-                    setStatus(msg, forceNotif = true)
-                }
-                interruptibleSleep((cfg.shizukuRetrySec * 1000.0).toLong())
+                lastPauseReason = "shell"
+                handleShellNotReady(cfg)
+                interruptibleSleep((cfg.shizukuRetrySec * 1000.0).roundToLong())
                 continue
             }
 
@@ -402,23 +406,24 @@ class PingService : Service() {
                 lastPauseReason = null
             }
 
-            val timeoutMs = (cfg.timeoutSec * 1000.0).toLong().coerceAtLeast(300L)
-            val latency = runPingWithBackup(cfg, timeoutMs)
+            val timeoutMs = (cfg.timeoutSec * 1000.0).roundToLong().coerceAtLeast(300L)
+            val result = runPingWithBackup(cfg, timeoutMs)
 
             if (!runningFlag.get()) break
 
-            if (latency >= 0L) {
+            if (result.latencyMs >= 0L) {
                 failCount = 0
                 consecutiveToggles = 0
-                setStatus("Aktif - OK (${latency}ms) • IP: $currentCellIp", forceNotif = false)
+                setStatus("Aktif - OK (${result.latencyMs}ms) • IP: $currentCellIp", forceNotif = false)
                 if (!cfg.compactLog) {
-                    addLog("OK (${latency}ms)")
+                    addLog("OK (${result.latencyMs}ms)")
                 }
-                interruptibleSleep((cfg.intervalSec * 1000.0).toLong())
+                interruptibleSleep((cfg.intervalSec * 1000.0).roundToLong())
             } else {
                 failCount++
-                addLog("TIMEOUT ($failCount/${cfg.failThreshold})")
-                setStatus("TIMEOUT ($failCount/${cfg.failThreshold})", forceNotif = true)
+                val reasonTag = result.failReason ?: "TIMEOUT"
+                addLog("$reasonTag ($failCount/${cfg.failThreshold})")
+                setStatus("$reasonTag ($failCount/${cfg.failThreshold})", forceNotif = true)
 
                 if (failCount >= cfg.failThreshold) {
                     val stillEligible = !isManuallyPaused &&
@@ -434,8 +439,9 @@ class PingService : Service() {
 
                     val oldIp = currentCellIp
                     val startGen = cellLinkGeneration
-                    addLog("Mode Pesawat ON-OFF (${cfg.airplaneDelaySec}s) | IP Lama: $oldIp")
-                    setStatus("Mode Pesawat (${cfg.airplaneDelaySec}s)...", forceNotif = true)
+                    val delayLabel = PingConfig.formatSec(cfg.airplaneDelaySec)
+                    addLog("Mode Pesawat ON-OFF (${delayLabel}s) | IP Lama: $oldIp")
+                    setStatus("Mode Pesawat (${delayLabel}s)...", forceNotif = true)
                     val ok = executeAirplaneToggle(cfg)
                     failCount = 0
                     consecutiveToggles++
@@ -447,9 +453,24 @@ class PingService : Service() {
                         interruptibleSleep(1500L)
                     }
                 } else {
-                    interruptibleSleep((cfg.intervalSec * 1000.0).toLong())
+                    interruptibleSleep((cfg.intervalSec * 1000.0).roundToLong())
                 }
             }
+        }
+    }
+
+    private fun handleShellNotReady(cfg: PingConfig) {
+        if (cfg.execMode == PingConfig.MODE_SHIZUKU) {
+            val detail = lastShizukuError.ifEmpty { "menunggu binder" }
+            if (detail != lastLoggedShizukuError) {
+                lastLoggedShizukuError = detail
+                addLog("WARN - Shizuku: $detail")
+            }
+            setStatus("Menunggu akses SHIZUKU...", forceNotif = false)
+        } else if (cfg.execMode == PingConfig.MODE_ASSISTANT) {
+            setStatus("PingIP belum dipilih sebagai Asisten Digital...", forceNotif = false)
+        } else {
+            setStatus("Gagal akses Root (su), coba lagi...", forceNotif = false)
         }
     }
 
@@ -461,21 +482,22 @@ class PingService : Service() {
         consecutiveToggles: Int
     ) {
         if (isAntiLoop) {
-            val cdSec = cfg.antiLoopCooldownSec
-            addLog("ANTI-LOOP (${consecutiveToggles}x tanpa OK) -> Cooldown ${cdSec}s")
-            waitCooldown(cdSec, "Anti-Loop (${cdSec}s)")
+            val cdLabel = PingConfig.formatSec(cfg.antiLoopCooldownSec)
+            addLog("ANTI-LOOP (${consecutiveToggles}x tanpa OK) -> Cooldown ${cdLabel}s")
+            waitCooldown(cfg.antiLoopCooldownSec, "Anti-Loop (${cdLabel}s)")
             return
         }
 
         if (cfg.postToggleMode == PingConfig.POST_IP_CHANGE) {
             waitForNewIpAndStabilize(cfg, oldIp, startGen)
         } else {
-            waitCooldown(cfg.cooldownSec, "Cooldown (${cfg.cooldownSec}s)")
+            val cdLabel = PingConfig.formatSec(cfg.cooldownSec)
+            waitCooldown(cfg.cooldownSec, "Cooldown (${cdLabel}s)")
         }
     }
 
     private fun waitForNewIpAndStabilize(cfg: PingConfig, oldIp: String, startGen: Int) {
-        val maxWaitMs = (cfg.ipWaitMaxSec * 1000.0).toLong().coerceAtLeast(2000L)
+        val maxWaitMs = (cfg.ipWaitMaxSec * 1000.0).roundToLong().coerceAtLeast(2000L)
         val tStart = SystemClock.elapsedRealtime()
         val deadline = tStart + maxWaitMs
         setStatus("Menunggu IP baru...", forceNotif = true)
@@ -512,17 +534,17 @@ class PingService : Service() {
         if (isMobileDataEnabledNativeOnly() == false) return
 
         if (!detected) {
-            addLog("WARN - Batas tunggu IP (${cfg.ipWaitMaxSec}s) habis, lanjut cek...")
+            addLog("WARN - Batas tunggu IP (${PingConfig.formatSec(cfg.ipWaitMaxSec)}s) habis, lanjut cek...")
             return
         }
 
         if (cfg.ipStabilizeSec > 0.001) {
-            waitCooldown(cfg.ipStabilizeSec, "Stabilisasi VPN (${cfg.ipStabilizeSec}s)...")
+            waitCooldown(cfg.ipStabilizeSec, "Stabilisasi VPN (${PingConfig.formatSec(cfg.ipStabilizeSec)}s)...")
         }
     }
 
     private fun waitCooldown(seconds: Double, label: String) {
-        val totalMs = (seconds * 1000.0).toLong().coerceAtLeast(200L)
+        val totalMs = (seconds * 1000.0).roundToLong().coerceAtLeast(200L)
         val endAt = SystemClock.elapsedRealtime() + totalMs
         setStatus(label, forceNotif = true)
         while (runningFlag.get()) {
@@ -548,7 +570,7 @@ class PingService : Service() {
                 addLog("ERROR - Gagal memicu Asisten Mode Pesawat ON")
                 return false
             }
-            val holdMs = maxOf(350L, (cfg.airplaneDelaySec * 1000.0).toLong())
+            val holdMs = maxOf(350L, (cfg.airplaneDelaySec * 1000.0).roundToLong())
             interruptibleSleep(holdMs)
             val okOff = svc.triggerAirplaneMode(false)
             if (!okOff) {
@@ -584,20 +606,20 @@ class PingService : Service() {
         }
     }
 
-    private fun runPingWithBackup(cfg: PingConfig, timeoutMs: Long): Long {
+    private fun runPingWithBackup(cfg: PingConfig, timeoutMs: Long): PingResult {
         val primary = pingSingleWithHardTimeout(cfg.targetPrimary, cfg.pingMethod, timeoutMs)
-        if (primary >= 0L) return primary
+        if (primary.latencyMs >= 0L) return primary
         if (cfg.targetBackup.isNotBlank() && runningFlag.get()) {
             return pingSingleWithHardTimeout(cfg.targetBackup, cfg.pingMethod, timeoutMs)
         }
-        return -1L
+        return primary
     }
 
-    private fun pingSingleWithHardTimeout(rawTarget: String, method: String, timeoutMs: Long): Long {
+    private fun pingSingleWithHardTimeout(rawTarget: String, method: String, timeoutMs: Long): PingResult {
         val connRef = AtomicReference<HttpURLConnection?>(null)
         val sockRef = AtomicReference<Socket?>(null)
         val future = try {
-            pingExecutor.submit<Long> {
+            pingExecutor.submit<PingResult> {
                 val t0 = SystemClock.elapsedRealtime()
                 when (method) {
                     PingConfig.PING_HTTP_204 -> doHttp204(rawTarget, timeoutMs.toInt(), connRef, t0)
@@ -606,7 +628,7 @@ class PingService : Service() {
                 }
             }
         } catch (_: Throwable) {
-            return -1L
+            return PingResult(-1L, "ERR_POOL")
         }
 
         return try {
@@ -615,16 +637,16 @@ class PingService : Service() {
             try { connRef.get()?.disconnect() } catch (_: Throwable) {}
             try { sockRef.get()?.close() } catch (_: Throwable) {}
             future.cancel(true)
-            -1L
+            PingResult(-1L, "TIMEOUT")
         } catch (_: Throwable) {
             try { connRef.get()?.disconnect() } catch (_: Throwable) {}
             try { sockRef.get()?.close() } catch (_: Throwable) {}
             future.cancel(true)
-            -1L
+            PingResult(-1L, "TIMEOUT")
         }
     }
 
-    private fun doHttp204(rawTarget: String, timeoutMs: Int, connRef: AtomicReference<HttpURLConnection?>, t0: Long): Long {
+    private fun doHttp204(rawTarget: String, timeoutMs: Int, connRef: AtomicReference<HttpURLConnection?>, t0: Long): PingResult {
         var clean = rawTarget.trim()
         clean = when {
             clean.startsWith("http://", ignoreCase = true) -> clean
@@ -635,7 +657,7 @@ class PingService : Service() {
         return executeKeepAliveHttp(clean, "GET", timeoutMs, connRef, t0) { code -> code == 204 }
     }
 
-    private fun doHttpsHead(rawTarget: String, timeoutMs: Int, connRef: AtomicReference<HttpURLConnection?>, t0: Long): Long {
+    private fun doHttpsHead(rawTarget: String, timeoutMs: Int, connRef: AtomicReference<HttpURLConnection?>, t0: Long): PingResult {
         val clean = rawTarget.trim().let {
             when {
                 it.startsWith("https://", ignoreCase = true) -> it
@@ -653,12 +675,13 @@ class PingService : Service() {
         connRef: AtomicReference<HttpURLConnection?>,
         t0: Long,
         isValidCode: (Int) -> Boolean
-    ): Long {
-        val url = try { URL(urlStr) } catch (_: Throwable) { return -1L }
+    ): PingResult {
+        val url = try { URL(urlStr) } catch (_: Throwable) { return PingResult(-1L, "URL_INVALID") }
+        var lastReason = "TIMEOUT"
         for (attempt in 0..1) {
             val elapsedBefore = SystemClock.elapsedRealtime() - t0
             val remMs = (timeoutMs - elapsedBefore).toInt()
-            if (remMs < 150) return -1L
+            if (remMs < 150) return PingResult(-1L, lastReason)
 
             var conn: HttpURLConnection? = null
             var keepAliveSafe = false
@@ -687,17 +710,18 @@ class PingService : Service() {
                 }
                 if (isValidCode(code)) {
                     keepAliveSafe = true
-                    return (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                    return PingResult((SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L))
                 } else {
-                    return -1L
+                    return PingResult(-1L, "HTTP_$code")
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 try { conn?.disconnect() } catch (_: Throwable) {}
+                lastReason = if (t is SocketTimeoutException) "TIMEOUT" else "ERR_${t.javaClass.simpleName}"
                 val fastFail = (SystemClock.elapsedRealtime() - t0) < (timeoutMs / 2)
                 if (attempt == 0 && fastFail && runningFlag.get() && !Thread.currentThread().isInterrupted) {
                     continue
                 }
-                return -1L
+                return PingResult(-1L, lastReason)
             } finally {
                 if (!keepAliveSafe) {
                     try { conn?.disconnect() } catch (_: Throwable) {}
@@ -705,10 +729,10 @@ class PingService : Service() {
                 connRef.set(null)
             }
         }
-        return -1L
+        return PingResult(-1L, lastReason)
     }
 
-    private fun doTcpConnect(rawTarget: String, timeoutMs: Int, sockRef: AtomicReference<Socket?>, t0: Long): Long {
+    private fun doTcpConnect(rawTarget: String, timeoutMs: Int, sockRef: AtomicReference<Socket?>, t0: Long): PingResult {
         var host = rawTarget.trim()
             .removePrefix("https://")
             .removePrefix("http://")
@@ -723,9 +747,9 @@ class PingService : Service() {
         sockRef.set(sock)
         return try {
             sock.connect(InetSocketAddress(host, port), timeoutMs)
-            (SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-        } catch (_: Throwable) {
-            -1L
+            PingResult((SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L))
+        } catch (t: Throwable) {
+            PingResult(-1L, if (t is SocketTimeoutException) "TIMEOUT" else "TCP_ERR")
         } finally {
             try { sock.close() } catch (_: Throwable) {}
             sockRef.set(null)
@@ -888,8 +912,24 @@ class PingService : Service() {
 
     private fun tryRebindShizukuBlocking(): Boolean {
         return try {
-            if (!Shizuku.pingBinder()) return false
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return false
+            if (!Shizuku.pingBinder()) {
+                try {
+                    ShizukuProvider.requestBinderForNonProviderProcess(applicationContext)
+                } catch (_: Throwable) {}
+                var waited = 0
+                while (!Shizuku.pingBinder() && waited < 600) {
+                    Thread.sleep(100L)
+                    waited += 100
+                }
+            }
+            if (!Shizuku.pingBinder()) {
+                lastShizukuError = "Binder Shizuku tidak aktif (buka app Shizuku)"
+                return false
+            }
+            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                lastShizukuError = "Izin Shizuku belum diberikan"
+                return false
+            }
             unbindShizuku()
             val latch = CountDownLatch(1)
             shizukuLatch = latch
@@ -899,13 +939,21 @@ class PingService : Service() {
                 .daemon(false)
                 .processNameSuffix("shizuku_shell")
                 .debuggable(false)
-                .version(48)
+                .version(49)
             shizukuArgs = args
             Shizuku.bindUserService(args, shizukuConn)
-            latch.await(3500L, TimeUnit.MILLISECONDS)
+            val completed = latch.await(4000L, TimeUnit.MILLISECONDS)
             val svc = shizukuService
-            svc != null && svc.asBinder().pingBinder()
-        } catch (_: Throwable) {
+            if (svc != null && svc.asBinder().pingBinder()) {
+                lastShizukuError = ""
+                lastLoggedShizukuError = ""
+                true
+            } else {
+                lastShizukuError = if (!completed) "Timeout bind UserService (4s)" else "UserService binder null"
+                false
+            }
+        } catch (t: Throwable) {
+            lastShizukuError = "${t.javaClass.simpleName}: ${t.message ?: "error"}"
             false
         }
     }
@@ -1021,7 +1069,7 @@ class PingService : Service() {
         val noIcon: Icon? = null
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_tile)
-            .setContentTitle("PingIP v4.7 • Toggle: ${toggleCount}x")
+            .setContentTitle("PingIP v4.8 • Toggle: ${toggleCount}x")
             .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

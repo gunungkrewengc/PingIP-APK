@@ -1,4 +1,4 @@
--keep class com.pingip.app.ShellUserService { *; }
+-keep class com.pingip.app.ShellUserService { <init>(...); *; }
 -keep class com.pingip.app.IShellService { *; }
 -keep class com.pingip.app.IShellService$** { *; }
 -keep class com.pingip.app.PingAssistantService { *; }

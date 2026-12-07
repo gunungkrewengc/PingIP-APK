@@ -32,6 +32,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuProvider
 import java.util.Locale
 
 class MainActivity : Activity(), PingService.UiListener {
@@ -51,6 +52,9 @@ class MainActivity : Activity(), PingService.UiListener {
     private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
         val ok = grantResult == PackageManager.PERMISSION_GRANTED
         Toast.makeText(this, if (ok) "Izin Shizuku diberikan" else "Izin Shizuku ditolak", Toast.LENGTH_SHORT).show()
+        if (ok && !PingService.isRunning) {
+            startForegroundService(Intent(this, PingService::class.java).setAction(PingService.ACTION_START))
+        }
     }
 
     private val statsTicker = object : Runnable {
@@ -64,7 +68,10 @@ class MainActivity : Activity(), PingService.UiListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        try { Shizuku.addRequestPermissionResultListener(shizukuPermListener) } catch (_: Throwable) {}
+        try {
+            ShizukuProvider.requestBinderForNonProviderProcess(applicationContext)
+            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
+        } catch (_: Throwable) {}
         if (!PingService.isRunning) {
             PingService.refreshStaticCellIp(this)
         }
@@ -137,7 +144,7 @@ class MainActivity : Activity(), PingService.UiListener {
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(this).apply {
-            text = "PingIP v4.7"
+            text = "PingIP v4.8"
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
@@ -315,7 +322,7 @@ class MainActivity : Activity(), PingService.UiListener {
         tvStatus.setTextColor(
             when {
                 !running -> Color.parseColor("#94A3B8")
-                PingService.currentStatus.contains("TIMEOUT") || PingService.currentStatus.contains("ERROR") -> Color.parseColor("#F87171")
+                PingService.currentStatus.contains("TIMEOUT") || PingService.currentStatus.contains("ERROR") || PingService.currentStatus.contains("GAGAL") -> Color.parseColor("#F87171")
                 PingService.currentStatus.contains("JEDA") || PingService.currentStatus.contains("Cooldown") || PingService.currentStatus.contains("Menunggu") -> Color.parseColor("#FBBF24")
                 else -> Color.parseColor("#34D399")
             }
@@ -337,11 +344,11 @@ class MainActivity : Activity(), PingService.UiListener {
             else -> "HTTPS HEAD"
         }
         val postStr = if (cfg.postToggleMode == PingConfig.POST_IP_CHANGE) {
-            "Tunggu IP (+${cfg.ipStabilizeSec}s)"
+            "Tunggu IP (+${PingConfig.formatSec(cfg.ipStabilizeSec)}s)"
         } else {
-            "Cooldown ${cfg.cooldownSec}s"
+            "Cooldown ${PingConfig.formatSec(cfg.cooldownSec)}s"
         }
-        tvMeta.text = "$modeStr • $methodStr • ${cfg.targetPrimary} • $postStr"
+        tvMeta.text = "$modeStr • $methodStr (${PingConfig.formatSec(cfg.intervalSec)}s) • ${cfg.targetPrimary} • $postStr"
 
         btnToggle.text = if (running) "STOP PINGIP" else "MULAI PINGIP"
         btnToggle.background = roundedBg(if (running) "#EF4444" else "#10B981", 10)
@@ -373,7 +380,10 @@ class MainActivity : Activity(), PingService.UiListener {
         if (cfg.execMode == PingConfig.MODE_SHIZUKU) {
             try {
                 if (!Shizuku.pingBinder()) {
-                    Toast.makeText(this, "Layanan Shizuku belum aktif", Toast.LENGTH_SHORT).show()
+                    ShizukuProvider.requestBinderForNonProviderProcess(applicationContext)
+                }
+                if (!Shizuku.pingBinder()) {
+                    Toast.makeText(this, "Layanan Shizuku belum aktif / belum terhubung", Toast.LENGTH_SHORT).show()
                 } else if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                     Shizuku.requestPermission(1001)
                     return
@@ -505,20 +515,20 @@ class MainActivity : Activity(), PingService.UiListener {
         val numInt = InputType.TYPE_CLASS_NUMBER
         val txt = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
 
-        val etAirplane = makeEdit("Jeda ON-OFF Mode Pesawat (detik)", cfg.airplaneDelaySec.toString(), "0.0", numDec)
-        val etIpStab = makeEdit("Jeda Stabilisasi VPN setelah IP Baru (detik, min 0.0)", cfg.ipStabilizeSec.toString(), "1.5", numDec)
-        val etIpMax = makeEdit("Batas Tunggu IP Baru Maksimal (detik)", cfg.ipWaitMaxSec.toString(), "15.0", numDec)
-        val etCooldown = makeEdit("Cooldown Tetap setelah Mode Pesawat (detik)", cfg.cooldownSec.toString(), "8.0", numDec)
-        val etInterval = makeEdit("Interval Cek Ping (detik)", cfg.intervalSec.toString(), "1.0", numDec)
-        val etTimeout = makeEdit("Timeout Maksimal Ping (detik)", cfg.timeoutSec.toString(), "1.0", numDec)
+        val etAirplane = makeEdit("Jeda ON-OFF Mode Pesawat (detik)", PingConfig.formatSec(cfg.airplaneDelaySec), "0.0", numDec)
+        val etIpStab = makeEdit("Jeda Stabilisasi VPN setelah IP Baru (detik, min 0.0)", PingConfig.formatSec(cfg.ipStabilizeSec), "1.5", numDec)
+        val etIpMax = makeEdit("Batas Tunggu IP Baru Maksimal (detik)", PingConfig.formatSec(cfg.ipWaitMaxSec), "15.0", numDec)
+        val etCooldown = makeEdit("Cooldown Tetap setelah Mode Pesawat (detik)", PingConfig.formatSec(cfg.cooldownSec), "8.0", numDec)
+        val etInterval = makeEdit("Interval Cek Ping (detik, min 0.1)", PingConfig.formatSec(cfg.intervalSec), "0.5", numDec)
+        val etTimeout = makeEdit("Timeout Maksimal Ping (detik)", PingConfig.formatSec(cfg.timeoutSec), "2.0", numDec)
         val etFail = makeEdit("Batas Gagal RTO (kali)", cfg.failThreshold.toString(), "2", numInt)
         val etAntiLimit = makeEdit("Anti-Loop: Batas Toggle Beruntun Tanpa OK (0 = nonaktif)", cfg.antiLoopLimit.toString(), "10", numInt)
-        val etAntiCd = makeEdit("Anti-Loop: Cooldown Saat Melambat (detik)", cfg.antiLoopCooldownSec.toString(), "30.0", numDec)
-        val etWatcher = makeEdit("Kecepatan Watcher Native (detik, min 0.2)", cfg.watcherSec.toString(), "0.5", numDec)
-        val etShizukuRetry = makeEdit("Coba Ulang Shizuku/Asisten di Awal (detik, min 0.5)", cfg.shizukuRetrySec.toString(), "2.0", numDec)
-        val etMaxLog = makeEdit("Batas Baris Log Layar", cfg.maxLogLines.toString(), "100", numInt)
-        val etPrimary = makeEdit("Target Ping Utama", cfg.targetPrimary, "cp.cloudflare.com/generate_204 / 1.1.1.1", txt)
-        val etBackup = makeEdit("Target Ping Cadangan (opsional, kosong = nonaktif)", cfg.targetBackup, "contoh: connectivitycheck.gstatic.com/generate_204", txt)
+        val etAntiCd = makeEdit("Anti-Loop: Cooldown Saat Melambat (detik)", PingConfig.formatSec(cfg.antiLoopCooldownSec), "30.0", numDec)
+        val etWatcher = makeEdit("Kecepatan Watcher Native (detik, min 0.1)", PingConfig.formatSec(cfg.watcherSec), "0.5", numDec)
+        val etShizukuRetry = makeEdit("Coba Ulang Shizuku/Asisten di Awal (detik, min 0.5)", PingConfig.formatSec(cfg.shizukuRetrySec), "2.0", numDec)
+        val etMaxLog = makeEdit("Batas Baris Log Layar", cfg.maxLogLines.toString(), "50", numInt)
+        val etPrimary = makeEdit("Target Ping Utama", cfg.targetPrimary, "cp.cloudflare.com/generate_204", txt)
+        val etBackup = makeEdit("Target Ping Cadangan (opsional, kosong = nonaktif)", cfg.targetBackup, "kosong = paling responsif", txt)
         val etVpnFilter = makeEdit("Filter Paket VPN (Root/Shizuku, kosong = semua VPN)", cfg.vpnPackageFilter, "xyz.easypro.httpcustom", txt)
 
         rgPing.setOnCheckedChangeListener { _, checkedId ->
@@ -537,7 +547,7 @@ class MainActivity : Activity(), PingService.UiListener {
         scroll.addView(box)
 
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Pengaturan PingIP v4.7")
+            .setTitle("Pengaturan PingIP v4.8")
             .setView(scroll)
             .setNegativeButton("BATAL", null)
             .setPositiveButton("SIMPAN") { _, _ ->
@@ -556,18 +566,18 @@ class MainActivity : Activity(), PingService.UiListener {
                     },
                     pauseOnWifi = cbWifi.isChecked,
                     compactLog = cbCompact.isChecked,
-                    airplaneDelaySec = etAirplane.text.toString().toDoubleOrNull() ?: cfg.airplaneDelaySec,
-                    ipStabilizeSec = etIpStab.text.toString().toDoubleOrNull() ?: cfg.ipStabilizeSec,
-                    ipWaitMaxSec = etIpMax.text.toString().toDoubleOrNull() ?: cfg.ipWaitMaxSec,
-                    cooldownSec = etCooldown.text.toString().toDoubleOrNull() ?: cfg.cooldownSec,
-                    intervalSec = etInterval.text.toString().toDoubleOrNull() ?: cfg.intervalSec,
-                    timeoutSec = etTimeout.text.toString().toDoubleOrNull() ?: cfg.timeoutSec,
-                    failThreshold = etFail.text.toString().toIntOrNull() ?: cfg.failThreshold,
-                    antiLoopLimit = etAntiLimit.text.toString().toIntOrNull() ?: cfg.antiLoopLimit,
-                    antiLoopCooldownSec = etAntiCd.text.toString().toDoubleOrNull() ?: cfg.antiLoopCooldownSec,
-                    watcherSec = etWatcher.text.toString().toDoubleOrNull() ?: cfg.watcherSec,
-                    shizukuRetrySec = etShizukuRetry.text.toString().toDoubleOrNull() ?: cfg.shizukuRetrySec,
-                    maxLogLines = etMaxLog.text.toString().toIntOrNull() ?: cfg.maxLogLines,
+                    airplaneDelaySec = PingConfig.parseSecInput(etAirplane.text.toString(), cfg.airplaneDelaySec),
+                    ipStabilizeSec = PingConfig.parseSecInput(etIpStab.text.toString(), cfg.ipStabilizeSec),
+                    ipWaitMaxSec = PingConfig.parseSecInput(etIpMax.text.toString(), cfg.ipWaitMaxSec),
+                    cooldownSec = PingConfig.parseSecInput(etCooldown.text.toString(), cfg.cooldownSec),
+                    intervalSec = PingConfig.parseSecInput(etInterval.text.toString(), cfg.intervalSec),
+                    timeoutSec = PingConfig.parseSecInput(etTimeout.text.toString(), cfg.timeoutSec),
+                    failThreshold = etFail.text.toString().trim().toIntOrNull() ?: cfg.failThreshold,
+                    antiLoopLimit = etAntiLimit.text.toString().trim().toIntOrNull() ?: cfg.antiLoopLimit,
+                    antiLoopCooldownSec = PingConfig.parseSecInput(etAntiCd.text.toString(), cfg.antiLoopCooldownSec),
+                    watcherSec = PingConfig.parseSecInput(etWatcher.text.toString(), cfg.watcherSec),
+                    shizukuRetrySec = PingConfig.parseSecInput(etShizukuRetry.text.toString(), cfg.shizukuRetrySec),
+                    maxLogLines = etMaxLog.text.toString().trim().toIntOrNull() ?: cfg.maxLogLines,
                     targetPrimary = etPrimary.text.toString().trim().ifEmpty { "cp.cloudflare.com/generate_204" },
                     targetBackup = etBackup.text.toString().trim(),
                     vpnPackageFilter = etVpnFilter.text.toString().trim()
@@ -580,7 +590,16 @@ class MainActivity : Activity(), PingService.UiListener {
                     Toast.makeText(this, "Pengaturan disimpan", Toast.LENGTH_SHORT).show()
                 }
                 refreshUi()
-                if (chosenMode == PingConfig.MODE_ASSISTANT && !PingAssistantService.isAssistantActive(this)) {
+                if (chosenMode == PingConfig.MODE_SHIZUKU) {
+                    try {
+                        if (!Shizuku.pingBinder()) {
+                            ShizukuProvider.requestBinderForNonProviderProcess(applicationContext)
+                        }
+                        if (Shizuku.pingBinder() && Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                            Shizuku.requestPermission(1001)
+                        }
+                    } catch (_: Throwable) {}
+                } else if (chosenMode == PingConfig.MODE_ASSISTANT && !PingAssistantService.isAssistantActive(this)) {
                     openAssistantSettings()
                 }
             }
